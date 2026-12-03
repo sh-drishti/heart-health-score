@@ -19,9 +19,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from contextlib import asynccontextmanager
-from typing import Any, Dict
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, Optional
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ValidationError
@@ -35,15 +37,18 @@ from backend import (
     profiles,
     self_service,
     service,
+    targets,
     users,
     validations,
+    water,
+    wearable,
 )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """
-    Create the auth and profile indexes on boot.
+    Create the indexes of the collections this API owns on boot.
 
     Tolerates an unreachable database so the service still starts and reports
     the problem per-request, matching how the Mongo-backed modules import lazily.
@@ -52,6 +57,9 @@ async def lifespan(_app: FastAPI):
     try:
         users.ensure_indexes()
         profiles.ensure_indexes()
+        wearable.ensure_indexes()
+        water.ensure_indexes()
+        targets.ensure_indexes()
     except Exception as exc:  # pragma: no cover - depends on the environment
         print(f"[startup] could not create indexes: {exc}", file=sys.stderr)
     yield
@@ -111,12 +119,27 @@ TAGS_METADATA = [
             "functions, but scoped to the caller's own record by their token."
         ),
     },
+    {
+        "name": "wearable",
+        "description": (
+            "Steps, heart rate, resting heart rate, sleep and blood pressure "
+            "that the app reads from Health Connect or HealthKit. The patient's "
+            "own: not scored, and not visible on any clinician route."
+        ),
+    },
+    {
+        "name": "water",
+        "description": (
+            "Water the patient logs in the app, and their own daily targets. "
+            "Private to the patient, like the wearable data."
+        ),
+    },
     {"name": "system", "description": "Unauthenticated service probes."},
 ]
 
 app = FastAPI(
     title="HHS Dashboard API",
-    version="1.1.0",
+    version="1.2.0",
     description=API_DESCRIPTION,
     openapi_tags=TAGS_METADATA,
     lifespan=lifespan,
@@ -727,6 +750,304 @@ def patch_my_profile(
         raise HTTPException(status_code=502, detail=str(exc))
 
     return {"patient_id": patient_id, "profile": saved}
+
+
+# --- Patient-logged data: wearable readings, water, targets ----------------
+#
+# The patient's own, from the app. Not scored, and no clinician route reads it.
+# Shared conventions, so food logging can follow the same shape later:
+#
+#   - Times are ISO 8601 with the phone's UTC offset. The local date of that
+#     time decides which day something belongs to, and times come back in the
+#     same offset.
+#   - Sending something again is always safe: wearable readings are matched by
+#     their type and start, logged entries by the app's `client_id`.
+#   - Day ranges are `from` and `to` (YYYY-MM-DD, inclusive), at most 366 days,
+#     oldest first, and days with nothing saved are left out.
+#   - Every 422 has `detail` as an array.
+
+LOG_422 = {
+    "description": (
+        "A value is out of range or malformed. `detail` is always an array, and "
+        "each entry's `loc` says where. Fix or drop that item and resend; "
+        "retrying the same payload fails again."
+    )
+}
+RANGE_422 = {"description": "`from` is after `to`, or the range is longer than 366 days."}
+MAX_RANGE_DAYS = 366
+
+
+def _patient_responses(*extra: Any) -> Dict[Any, Any]:
+    responses = dict(guarded("patient")["responses"])
+    for code, body in extra:
+        responses[code] = body
+    return responses
+
+
+def _day_range(start: Optional[date], end: Optional[date], default_days: int = 30) -> tuple:
+    """
+    Resolve `from`/`to`. `to` defaults to tomorrow in UTC, which includes today
+    in every time zone; `from` defaults to `default_days` before it. Problems are
+    raised as request errors so `detail` is an array, like every other 422 here.
+    """
+
+    end = end or datetime.now(timezone.utc).date() + timedelta(days=1)
+    start = start or end - timedelta(days=default_days)
+    problem = None
+    if start > end:
+        problem = "`from` must not be after `to`"
+    elif (end - start).days + 1 > MAX_RANGE_DAYS:
+        problem = f"The range can be at most {MAX_RANGE_DAYS} days"
+    if problem:
+        raise RequestValidationError([
+            {"type": "value_error", "loc": ["query", "from"], "msg": problem, "input": start.isoformat()}
+        ])
+    return start, end
+
+
+FromQuery = Query(default=None, alias="from", description="First day, YYYY-MM-DD.")
+ToQuery = Query(
+    default=None,
+    alias="to",
+    description="Last day, inclusive. Defaults to tomorrow in UTC, which includes today everywhere.",
+)
+
+
+@api.post(
+    "/me/wearable/readings",
+    tags=["wearable"],
+    summary="Save readings from Health Connect / HealthKit" + roles_note("patient"),
+    responses=_patient_responses((422, LOG_422)),
+)
+def save_my_wearable_readings(
+    body: wearable.WearableSyncIn,
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """
+    Any mix of `steps`, `active_calories`, `total_calories`, `distance`,
+    `heart_rate`, `resting_heart_rate`, `blood_pressure` and `sleep` readings,
+    from any days, up to 2000 per request, each in the
+    shape Health Connect keeps it. Send them as often as you like. A reading
+    sent again replaces the saved one unless the saved one is newer, so a day's
+    step total only moves forward and a resent reading is never duplicated.
+    """
+
+    try:
+        return wearable.save_readings(patient_id, body)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@api.get(
+    "/me/wearable/latest",
+    tags=["wearable"],
+    summary="Newest reading of each type" + roles_note("patient"),
+    **guarded("patient"),
+)
+def my_latest_wearable(patient_id: str = Depends(auth.current_patient_id)):
+    """
+    Each type is its newest reading, or null if there has never been one: show
+    "No data", never 0. `steps` is the most recent day's total; its `date`
+    tells today's steps from yesterday's.
+    """
+
+    try:
+        return {"patient_id": patient_id, **wearable.latest(patient_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@api.get(
+    "/me/wearable/days",
+    tags=["wearable"],
+    summary="Daily summaries" + roles_note("patient"),
+    responses=_patient_responses((422, RANGE_422)),
+)
+def my_wearable_days(
+    start: Optional[date] = FromQuery,
+    end: Optional[date] = ToQuery,
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """
+    Per local day: steps, active and total calories, distance, heart rate
+    average/lowest/highest, the latest resting heart rate, sleep (minutes and
+    stages, for sessions that ended that day), and every blood pressure reading.
+    Defaults to the last 30 days.
+    """
+
+    start, end = _day_range(start, end)
+    try:
+        days = wearable.daily(patient_id, start, end)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"patient_id": patient_id, "from": start.isoformat(), "to": end.isoformat(), "days": days}
+
+
+@api.get(
+    "/me/wearable/readings",
+    tags=["wearable"],
+    summary="Saved readings of one type" + roles_note("patient"),
+    responses=_patient_responses((422, RANGE_422)),
+)
+def my_wearable_readings(
+    kind: str = Query(alias="type", pattern="^(" + "|".join(wearable.TYPES) + ")$"),
+    start: Optional[date] = FromQuery,
+    end: Optional[date] = ToQuery,
+    limit: int = Query(default=500, ge=1, le=2000),
+    after: Optional[datetime] = Query(
+        default=None,
+        description="For the next page: the previous response's `next_after`.",
+    ),
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """
+    The individual readings, oldest first, for charts such as heart rate
+    through a day. Defaults to the last 7 days. `next_after` is null on the
+    last page.
+    """
+
+    start, end = _day_range(start, end, default_days=7)
+    try:
+        page = wearable.readings(patient_id, kind, start, end, limit, after)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"patient_id": patient_id, "type": kind, "from": start.isoformat(), "to": end.isoformat(), **page}
+
+
+@api.post(
+    "/me/water",
+    tags=["water"],
+    status_code=201,
+    summary="Log water" + roles_note("patient"),
+    responses=_patient_responses(
+        (200, {"description": "This `client_id` was already saved; the saved entry is returned unchanged."}),
+        (422, LOG_422),
+    ),
+)
+def log_my_water(
+    body: water.WaterLogIn,
+    response: Response,
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """
+    `201` with the new entry, or `200` with the saved one when this
+    `client_id` was sent before (a retry). Either way the app can mark the
+    entry as synced.
+    """
+
+    try:
+        entry, created = water.add(patient_id, body)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if not created:
+        response.status_code = 200
+    return entry
+
+
+@api.get(
+    "/me/water",
+    tags=["water"],
+    summary="One day's water" + roles_note("patient"),
+    **guarded("patient"),
+)
+def my_water_day(
+    day: date = Query(alias="date", description="The phone's local date, YYYY-MM-DD."),
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """The day's entries, newest first, their total, and the goal (null if none is set)."""
+
+    try:
+        return water.day(patient_id, day)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@api.delete(
+    "/me/water/{client_id}",
+    tags=["water"],
+    status_code=204,
+    summary="Remove a water entry" + roles_note("patient"),
+    responses=_patient_responses(
+        (404, {"description": "No entry with this `client_id`."}),
+        (409, {"description": "The entry's day is before yesterday; older entries are kept."}),
+    ),
+)
+def remove_my_water(client_id: UUID, patient_id: str = Depends(auth.current_patient_id)):
+    """Only while the entry's day is today or yesterday. To change an amount, remove and add."""
+
+    try:
+        found = water.remove(patient_id, client_id)
+    except water.EditWindowClosed:
+        raise HTTPException(
+            status_code=409,
+            detail="Entries can be removed only on the day they are for or the day after",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if not found:
+        raise HTTPException(status_code=404, detail="No water entry with this client_id")
+    return Response(status_code=204)
+
+
+@api.get(
+    "/me/water/days",
+    tags=["water"],
+    summary="Daily water totals" + roles_note("patient"),
+    responses=_patient_responses((422, RANGE_422)),
+)
+def my_water_days(
+    start: Optional[date] = FromQuery,
+    end: Optional[date] = ToQuery,
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """Totals per day for the trend chart, with the current goal. Defaults to the last 30 days."""
+
+    start, end = _day_range(start, end)
+    try:
+        days = water.daily(patient_id, start, end)
+        goal = targets.get(patient_id).get("water_goal_ml")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {
+        "patient_id": patient_id,
+        "from": start.isoformat(),
+        "to": end.isoformat(),
+        "goal_ml": goal,
+        "days": days,
+    }
+
+
+@api.get(
+    "/me/targets",
+    tags=["water"],
+    summary="Your daily targets" + roles_note("patient"),
+    **guarded("patient"),
+)
+def my_targets(patient_id: str = Depends(auth.current_patient_id)):
+    """Each target is null until set: the water goal and the daily activity goals."""
+
+    try:
+        return {"patient_id": patient_id, **targets.get(patient_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@api.patch(
+    "/me/targets",
+    tags=["water"],
+    summary="Set your daily targets" + roles_note("patient"),
+    responses=_patient_responses((422, LOG_422)),
+)
+def set_my_targets(
+    body: targets.TargetsPatch,
+    patient_id: str = Depends(auth.current_patient_id),
+):
+    """Send only what changes; null clears a target."""
+
+    try:
+        return {"patient_id": patient_id, **targets.update(patient_id, body)}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 app.include_router(api)
